@@ -556,6 +556,8 @@ PROVIDERS: dict[str, Provider] = {p.name: p for p in [
              model="ilmu-glm-5.3-flash"),
     Provider("codex", "OpenAI Codex CLI (ChatGPT plan, no tools)", _codex, 200_000),
     # Gemini Enterprise, RakyatDigital account: ONLY via prefer, never in a chain, no fallback.
+    Provider("vertex-neon", "Gemini Enterprise · Gemini 4 Neon (RakyatDigital, org data only)",
+             _vertex("gemini-4-neon"), 7_000, model="gemini-4-neon"),
     Provider("vertex-carbon", "Gemini Enterprise · Gemini 4 Carbon (RakyatDigital, org data only)",
              _vertex("gemini-4-carbon"), 7_000, model="gemini-4-carbon"),
     Provider("vertex-argon", "Gemini Enterprise · Gemini 4 Argon (RakyatDigital, org data only)",
@@ -813,7 +815,8 @@ def delegate(prompt: str, files: list[str] | None = None, cwd: str | None = None
     prefer: provider names to try first, e.g. ["gemini"]. Default order starts with ilmu (ILMU
     GLM 5.3, paid credit), then agy-flash, agy-sonnet, copilot, codex (OpenAI Codex, ChatGPT
     plan, no tools), gemini, mistral, groq, agy-gptoss, openrouter, and ilmu-flash last.
-    prefer ["vertex-carbon"] (strongest) or ["vertex-argon"] (faster) = Gemini Enterprise on the
+    prefer ["vertex-neon"] (the user's default for Vertex), ["vertex-carbon"] or ["vertex-argon"]
+    (faster) = Gemini Enterprise on the
     RakyatDigital government account: ONLY for RakyatDigital/work or public material, never
     personal data; no fallback to other providers, and follow-ups stay on it.
     The answer ends with the provider used and a session id for follow_up.
