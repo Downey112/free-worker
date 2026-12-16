@@ -1,25 +1,28 @@
 # free-worker
 
-A read-only MCP worker for Claude Code. Claude hands it drafting, file reading, web lookups and reviews; it sends each task to the first model that still has quota, and moves to the next when one runs out. The first choice is ILMU's GLM 5.3 (paid credit); after that it uses **free** models.
+A read-only MCP worker for Claude Code. Claude hands it drafting, file reading, web lookups and reviews; it sends each task to the first model that still has quota, and moves to the next when one runs out. The first choice is ILMU's GLM 5.3; direct Claude Code, Antigravity/Gemini, Codex and other providers remain available as fallbacks or explicit preferences.
 
 ## Providers, in fallback order
 
 | Name | What | Needs | Web search |
 | --- | --- | --- | --- |
 | `ilmu` | ILMU API (YTL AI Labs, the model behind ILMUcode) · `ilmu-glm-5.3`. **Paid** pay-as-you-go credit; first choice for drafting, file reading, reviews and web lookups | `setup ilmu` | yes (server-side search, RM0.04/search) |
-| `agy-flash` | Antigravity CLI · Gemini 3.8 Flash (High) | agy installed and logged in | yes |
-| `agy-sonnet` | Antigravity CLI · Claude Sonnet 4.6 (Thinking) | same | yes |
+| `claude` | Claude Code CLI · Sonnet, locked to restricted no-tool mode | `claude` installed and logged in | no |
+| `agy-high` | Antigravity CLI · Gemini 4 Hydrogen (High) | agy installed and logged in | yes |
+| `agy-xhigh` | Antigravity CLI · Gemini 4 Hydrogen (XHigh) | same | yes |
+| `agy-medium` | Antigravity CLI · Gemini 4 Hydrogen (Medium) | same | yes |
+| `agy-low` | Antigravity CLI · Gemini 4 Hydrogen (Low) | same | yes |
 | `copilot` | GitHub Copilot CLI (Auto model) | `copilot` installed and logged in | yes (web_fetch, web lookups only) |
 | `gemini` | Gemini API free key | `setup gemini` | Google Search grounding |
 | `mistral` | Mistral API free credits | `setup mistral` | no |
 | `groq` | Groq free API (gpt-oss-120b) | `setup groq` | browser search |
-| `agy-gptoss` | Antigravity CLI · GPT-OSS 120B | agy | yes |
+| `codex` | OpenAI Codex CLI on the ChatGPT plan, locked to read-only/no-tools mode | `codex` installed and logged in | no |
 | `openrouter` | OpenRouter `:free` models (50/day) | `setup openrouter` | no |
 | `ilmu-flash` | ILMU API · `ilmu-glm-5.3-flash` (~10x cheaper than GLM 5.3), last-resort backup | same key | yes (server-side search, RM0.04/search) |
 
 Providers without a key are skipped. When a provider returns a quota error (agy's "Resets in …", HTTP 429, or HTTP 402 / ILMU `billing.*` for no credit left), it cools down for that long and the next one is used. Each answer ends with the provider used, a session id, and which providers it fell back past.
 
-Reviews (`review`) try ILMU GLM 5.3, then Sonnet. Web lookups go ILMU GLM 5.3 (server-side web search, RM0.04 per search plus result tokens, paid) → Copilot (web_fetch only) → Gemini → Groq → ILMU Flash, with the agy providers last.
+Reviews (`review`) try ILMU GLM 5.3, direct Claude Sonnet, then Antigravity/Gemini. Web lookups go ILMU GLM 5.3 → Copilot (web_fetch only) → Gemini → Groq → ILMU Flash, with Antigravity/Gemini last.
 
 ## Tools
 
@@ -31,7 +34,7 @@ Reviews (`review`) try ILMU GLM 5.3, then Sonnet. Web lookups go ILMU GLM 5.3 (s
 - `follow_up(session_id, question, prefer?)`: revision rounds; any provider can continue a session.
 - `status()`: which providers are set up, cooling down, and used today.
 
-`prefer` puts named providers first, e.g. `["gemini"]` for a very long document.
+`prefer` puts named providers first, e.g. `["claude"]`, `["codex"]`, `["ilmu"]` or `["agy-xhigh"]`.
 
 ## Safety
 
@@ -41,10 +44,9 @@ Reviews (`review`) try ILMU GLM 5.3, then Sonnet. Web lookups go ILMU GLM 5.3 (s
 - Sessions (which can contain file text) are deleted after 7 days.
 - `browse` only reads: it loads pages and never clicks, types or fills forms. Each page gets a fresh browser context in a separate child process (killed with its Chromium if it hangs), never your real Chrome profile or its logins. Only public http/https hosts are allowed; every request a page makes is checked, redirects are followed one hop at a time with each hop checked, so nothing reaches localhost or your LAN (tested with a page that tried an image, fetch, WebSocket, meta refresh and a 302 into `127.0.0.1`). Service workers are blocked, WebSockets are mocked and never connect, downloads are off, and page text is passed to the model as untrusted data.
 - agy gets file paths rather than file text, and tasks longer than ~24,000 characters skip agy (Windows command-line limit).
+- `claude` runs Claude Code in restricted mode with no built-in tools, no MCP servers, no Chrome and no session persistence. It only receives text that free-worker has already checked and inlined.
 - Copilot runs in an empty folder with its built-in MCP servers off. Drafting, analysis and review tasks give it no tools at all, so it only sees the text free-worker passes it, after the blocklist above. Only web lookups give it a tool: `web_fetch` and nothing else (no shell, write or other file tools), with any URL allowed, and those calls send only the query text, never files. Copilot CLI has no read-only switch and ignores `--available-tools=""`, which is why the no-tool allowlist holds a tool name that doesn't exist. Copilot's own saved copy of each session is deleted right after the call. Prompts go to GitHub, so files passed to this provider leave the machine, as they do with the other API providers.
 - `codex` (OpenAI Codex CLI on the ChatGPT plan, after `copilot` in delegate/analyze/review) runs in an empty folder with `--ephemeral --sandbox read-only` and 22 features switched off (`CODEX_FEATURES_OFF`: shell, code-execution host, image viewer, sub-agents, web, ChatGPT apps/plugins, browser, computer use…). Read-only alone is not enough on Windows: Codex could still view images anywhere and call ChatGPT app connectors (deploy sites, change sharing). Tested 2026-11-27 on codex-cli 0.172.0: a canary file could not be read directly, through the tool host or through a sub-agent. Sign in once with `codex login`.
-- `vertex-carbon` / `vertex-argon` (Gemini Enterprise, Gemini 4 Carbon / Argon) use the RakyatDigital government account and are for **organisational or public material only, never personal data**. They are in no fallback chain: they run only when named in `prefer`, never fall back to another provider, and a follow-up of a vertex session stays on vertex (a non-vertex session can't be moved to vertex). Sign in once with `scripts/vertex-login.ps1` (its own gcloud folder, `~/.rakyatdigital-gcloud`, owner-only). Every call appears in that account's Gemini history. Prompts are capped at 30,000 characters.
-
 ## Add a free key (optional, any time)
 
 Run in your own PowerShell window. Never paste keys into the chat.
