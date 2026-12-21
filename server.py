@@ -89,6 +89,17 @@ CODEX_LOCKDOWN = (
     + [arg for f in CODEX_FEATURES_OFF for arg in ("-c", f"features.{f}=false")]
     + ["-c", 'web_search="disabled"', "-"]
 )
+# Gemini Enterprise seat from the AI untuk Rakyat programme. The
+# account belongs to a government organisation, so no personal data goes to it, and what is sent
+# there goes nowhere else: vertex providers are in no chain and never fall back (see _route and
+# follow_up).
+# Project and app ids live in ~/.free-worker/config.json under "vertex" ({"project", "app_id"}),
+# not in this repo.
+VERTEX_GCLOUD_CONFIG = Path.home() / ".rakyatdigital-gcloud"  # created by scripts/vertex-login.ps1
+GCLOUD_CMD = Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Cloud SDK/google-cloud-sdk/bin/gcloud.cmd"
+VERTEX_MAX_PROMPT_CHARS = 30_000
+VERTEX_TIMEOUT = 300
+
 READ_ONLY = (
     "READ-ONLY MODE: Do not create, modify, or delete any files, do not run "
     "builds/installs/migrations, and do not mutate git state."
@@ -398,6 +409,81 @@ def _codex(system: str, messages: list[dict], web: bool, cwd: str | None) -> str
     raise Skip(f"Codex exit {r.returncode}: {detail[-300:]}")
 
 
+def _vertex_token() -> str:
+    env = {**os.environ, "CLOUDSDK_CONFIG": str(VERTEX_GCLOUD_CONFIG)}
+    try:
+        r = subprocess.run([str(GCLOUD_CMD), "auth", "print-access-token", "--quiet"], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        raise Skip("gcloud could not run to get a RakyatDigital token")
+    try:
+        token = r.stdout.decode("ascii").strip()
+    except UnicodeDecodeError:
+        token = ""
+    if r.returncode != 0 or not token or not all("!" <= c <= "~" for c in token):
+        # Skip, not QuotaHit: a cooldown would outlast the next sign-in.
+        raise Skip("RakyatDigital sign-in expired: run scripts/vertex-login.ps1")
+    return token
+
+
+def _vertex_answer(events: Any) -> str:
+    """Final answer of a streamAssist response (verified live 2026-11-26): text at
+    replies[].groundedContent.content.text; thinking summaries (content.thought) skipped."""
+    def nested(v: Any):
+        if isinstance(v, dict):
+            for k, c in v.items():
+                if k == "text" and isinstance(c, str):
+                    yield c
+                else:
+                    yield from nested(c)
+        elif isinstance(v, list):
+            for c in v:
+                yield from nested(c)
+    parts: list[str] = []
+    for ev in events if isinstance(events, list) else [events]:
+        for reply in ((ev or {}).get("answer") or {}).get("replies") or []:
+            content = ((reply or {}).get("groundedContent") or {}).get("content") if isinstance(reply, dict) else None
+            if isinstance(content, dict):
+                if content.get("thought") is not True and isinstance(content.get("text"), str):
+                    parts.append(content["text"])
+            else:
+                parts.extend(nested(reply))
+    return "".join(parts)
+
+
+def _vertex(model_id: str) -> Callable[..., str]:
+    def call(system: str, messages: list[dict], web: bool, cwd: str | None) -> str:
+        text = f"{system}\n\n{_transcript(messages)}"
+        if len(text) > VERTEX_MAX_PROMPT_CHARS:
+            raise Skip(f"prompt too long for Vertex ({len(text):,} chars > {VERTEX_MAX_PROMPT_CHARS:,})")
+        vcfg = _load(CONFIG_FILE, {}).get("vertex", {})
+        if not (re.fullmatch(r"[a-z0-9-]+", vcfg.get("project", "")) and re.fullmatch(r"[\w-]+", vcfg.get("app_id", ""))):
+            raise Skip('Vertex not configured: add "vertex": {"project", "app_id"} to ~/.free-worker/config.json')
+        token = _vertex_token()
+        url = (f"https://discoveryengine.googleapis.com/v1/projects/{vcfg['project']}/locations/global"
+               f"/collections/default_collection/engines/{vcfg['app_id']}/assistants/default_assistant:streamAssist")
+        try:
+            resp = httpx.post(url, json={"query": {"text": text}, "generationSpec": {"modelId": model_id}},
+                              headers={"Authorization": f"Bearer {token}"}, timeout=VERTEX_TIMEOUT,
+                              follow_redirects=False)
+            try:
+                _http_error(resp)
+            except (QuotaHit, Skip) as e:
+                e.args = tuple(str(a).replace(token, "[redacted]") for a in e.args)
+                if isinstance(e, QuotaHit):
+                    e.reason = e.reason.replace(token, "[redacted]")
+                raise
+            answer = _vertex_answer(resp.json())
+        except httpx.HTTPError as e:
+            raise Skip(f"network: {type(e).__name__}")
+        except ValueError:
+            raise Skip("invalid Vertex response")
+        if not answer.strip():
+            raise Skip("Vertex response contained no reply text")
+        return answer.replace(token, "[redacted]")
+    return call
+
+
 def _http_error(resp: httpx.Response) -> None:
     if resp.status_code < 400:
         return
@@ -523,7 +609,18 @@ PROVIDERS: dict[str, Provider] = {p.name: p for p in [
              _openai_compat("https://api.ilmu.ai/v1", "ilmu", model="ilmu-nemo-nano", stream=True),
              200_000, needs_key="ilmu", model="ilmu-nemo-nano"),
     Provider("codex", "OpenAI Codex CLI (ChatGPT plan, no tools)", _codex, 200_000),
+    # Gemini Enterprise, RakyatDigital account: ONLY via prefer, never in a chain, no fallback.
+    Provider("vertex-neon", "Gemini Enterprise · Gemini 4 Neon (RakyatDigital, no personal data)",
+             _vertex("gemini-4-neon"), 7_000, model="gemini-4-neon"),
+    Provider("vertex-carbon", "Gemini Enterprise · Gemini 4 Carbon (RakyatDigital, no personal data)",
+             _vertex("gemini-4-carbon"), 7_000, model="gemini-4-carbon"),
+    Provider("vertex-argon", "Gemini Enterprise · Gemini 4 Argon (RakyatDigital, no personal data)",
+             _vertex("gemini-4-argon"), 7_000, model="gemini-4-argon"),
 ]}
+
+
+def _is_vertex(name: str) -> bool:
+    return name.startswith("vertex")
 
 CHAINS = {
     "delegate": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
@@ -531,6 +628,7 @@ CHAINS = {
     "web": ["copilot", "ilmu", "agy-high", "agy-xhigh", "gemini", "groq", "ilmu-flash"],
     "review": ["copilot", "ilmu", "nemo-super", "agy-high", "agy-xhigh", "codex", "gemini", "mistral", "groq", "openrouter", "ilmu-flash", "nemo-nano", "claude"],
 }
+assert not any(_is_vertex(p) for chain in CHAINS.values() for p in chain), "vertex must never be in a chain"
 
 
 def _route(kind: str, system: str, messages: list[dict], *, web: bool = False, cwd: str | None = None,
@@ -538,7 +636,11 @@ def _route(kind: str, system: str, messages: list[dict], *, web: bool = False, c
     """Try providers in order. paths_prompt is an alternative message list for providers
     that read files themselves (agy) instead of receiving inlined text."""
     tried: list[str] = []
-    chain = (prefer or []) + [p for p in CHAINS[kind] if p not in (prefer or [])]
+    if any(_is_vertex(p) for p in prefer or []):
+        # Only the named vertex providers, never a fallback to anything else.
+        chain = [p for p in prefer if _is_vertex(p)]
+    else:
+        chain = (prefer or []) + [p for p in CHAINS[kind] if p not in (prefer or [])]
     cfg = _load(CONFIG_FILE, {})
     for name in chain:
         p = PROVIDERS.get(name)
@@ -599,6 +701,8 @@ def _finish(kind: str, system: str, messages: list[dict], cwd: str | None, web: 
     else:
         sid = uuid.uuid4().hex[:12]
         data = {"kind": kind, "system": system, "cwd": cwd, "web": web, "created": time.time()}
+        if _is_vertex(provider):
+            data["vertex"] = provider  # follow_up stays on vertex only
     data["messages"] = messages + [reply]
     data["path_messages"] = (path_messages or messages) + [reply]
     _save(_session_path(sid), data)
@@ -765,6 +869,8 @@ def delegate(prompt: str, files: list[str] | None = None, cwd: str | None = None
     prefer: provider names to try first, e.g. ["claude"]. Default order starts with ilmu (ILMU
     GLM 5.3), then Claude Code Sonnet, agy Gemini 4 Hydrogen, Copilot, Codex, API providers,
     and ilmu-flash last.
+    prefer ["vertex-neon"], ["vertex-carbon"] or ["vertex-argon"] = Gemini Enterprise on the user's
+    Rakyat Digital account: never personal data; no fallback, and follow-ups stay on it.
     The answer ends with the provider used and a session id for follow_up.
     """
     body = f"{prompt}\n\n{RETURN_FORMAT}"
@@ -881,6 +987,13 @@ def follow_up(session_id: str, question: str, prefer: list[str] | None = None) -
     data = _load(_session_path(session_id), None)
     if not data:
         raise WorkerError(f"No session {session_id} (sessions expire after 7 days).")
+    wants_vertex = any(_is_vertex(p) for p in prefer or [])
+    if data.get("vertex"):
+        # Rakyat Digital conversation: never let it continue on a non-vertex provider.
+        prefer = [p for p in prefer or [] if _is_vertex(p)] or [data["vertex"]]
+    elif wants_vertex:
+        raise WorkerError("This session was not started on Gemini Enterprise; personal/other content "
+                          "must not be sent to the RakyatDigital account. Start a new delegate with prefer vertex.")
     ask = {"role": "user", "content": question}
     msgs = data["messages"] + [ask]
     by_path = data.get("path_messages", data["messages"]) + [ask]
@@ -897,6 +1010,10 @@ def status() -> dict[str, Any]:
     rows = {}
     for name, p in PROVIDERS.items():
         ready = not p.needs_key or bool(cfg.get(p.needs_key, {}).get("key"))
+        if _is_vertex(name) and not (VERTEX_GCLOUD_CONFIG.exists() and cfg.get("vertex")):
+            rows[name] = {"provider": p.label, "set_up": False, "model": p.model,
+                          "state": "not set up: vertex config or sign-in missing (see README)", "calls_today": 0}
+            continue
         cd = _cooling(name)
         rows[name] = {
             "provider": p.label,
