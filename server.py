@@ -89,10 +89,9 @@ CODEX_LOCKDOWN = (
     + [arg for f in CODEX_FEATURES_OFF for arg in ("-c", f"features.{f}=false")]
     + ["-c", 'web_search="disabled"', "-"]
 )
-# Gemini Enterprise seat from the AI untuk Rakyat programme. The
-# account belongs to a government organisation, so no personal data goes to it, and what is sent
-# there goes nowhere else: vertex providers are in no chain and never fall back (see _route and
-# follow_up).
+# Gemini Enterprise seat from the AI untuk Rakyat programme. The account belongs to a government
+# organisation, so no personal data goes to it (see _looks_personal). It and agy (the personal
+# Google AI plan) back each other up: when one is out of quota, _route tries the other.
 # Project and app ids live in ~/.free-worker/config.json under "vertex" ({"project", "app_id"}),
 # not in this repo.
 VERTEX_GCLOUD_CONFIG = Path.home() / ".rakyatdigital-gcloud"  # created by scripts/vertex-login.ps1
@@ -469,6 +468,8 @@ def _vertex(model_id: str) -> Callable[..., str]:
             try:
                 _http_error(resp)
             except (QuotaHit, Skip) as e:
+                if resp.status_code in (401, 403):  # no cooldown: signing in again fixes it at once
+                    raise Skip(f"RakyatDigital account refused ({resp.status_code}): run scripts/vertex-login.ps1")
                 e.args = tuple(str(a).replace(token, "[redacted]") for a in e.args)
                 if isinstance(e, QuotaHit):
                     e.reason = e.reason.replace(token, "[redacted]")
@@ -609,7 +610,7 @@ PROVIDERS: dict[str, Provider] = {p.name: p for p in [
              _openai_compat("https://api.ilmu.ai/v1", "ilmu", model="ilmu-nemo-nano", stream=True),
              200_000, needs_key="ilmu", model="ilmu-nemo-nano"),
     Provider("codex", "OpenAI Codex CLI (ChatGPT plan, no tools)", _codex, 200_000),
-    # Gemini Enterprise, RakyatDigital account: ONLY via prefer, never in a chain, no fallback.
+    # Gemini Enterprise, RakyatDigital account: backs up agy and is backed up by it; no web search.
     Provider("vertex-neon", "Gemini Enterprise · Gemini 4 Neon (RakyatDigital, no personal data)",
              _vertex("gemini-4-neon"), 7_000, model="gemini-4-neon"),
     Provider("vertex-carbon", "Gemini Enterprise · Gemini 4 Carbon (RakyatDigital, no personal data)",
@@ -622,25 +623,51 @@ PROVIDERS: dict[str, Provider] = {p.name: p for p in [
 def _is_vertex(name: str) -> bool:
     return name.startswith("vertex")
 
+
+# The two Gemini accounts, each other's backup when one runs out.
+AGY_PAIR, VERTEX_PAIR = ["agy-high", "agy-xhigh"], ["vertex-neon"]
+
+
+def _is_gemini_account(name: str) -> bool:
+    return _is_vertex(name) or name.startswith("agy-")
+
+
+def _looks_personal(text: str) -> bool:
+    """Rough safety net for the government-run account: email, Malaysian mobile or MyKad number.
+    It can't recognise every kind of personal data, hence the tools' `personal` flag."""
+    return bool(re.search(r"[\w.+-]+@[\w-]+\.[a-z]{2,}", text, re.I)
+                or re.search(r"(?<!\d)(?:\+?60[- ]?|0)1\d[- ]?\d{3,4}[- ]?\d{4}(?!\d)", text)
+                or re.search(r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])-?\d{2}-?\d{4}(?!\d)", text))
+
+
+def _chain(kind: str, prefer: list[str] | None, gemini_only: bool = False) -> list[str]:
+    prefer = list(prefer or [])
+    if gemini_only or any(_is_vertex(p) for p in prefer):
+        # Asked for Gemini Enterprise: stay on the named providers and the two Gemini accounts.
+        rest = AGY_PAIR + VERTEX_PAIR
+    elif any(_is_gemini_account(p) for p in prefer):
+        rest = VERTEX_PAIR + CHAINS[kind]
+    else:
+        rest = CHAINS[kind]
+    return list(dict.fromkeys(prefer + rest))
+
 CHAINS = {
-    "delegate": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
-    "analyze": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
+    "delegate": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
+    "analyze": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
     "web": ["copilot", "ilmu", "agy-high", "agy-xhigh", "gemini", "groq", "ilmu-flash"],
-    "review": ["copilot", "ilmu", "nemo-super", "agy-high", "agy-xhigh", "codex", "gemini", "mistral", "groq", "openrouter", "ilmu-flash", "nemo-nano", "claude"],
+    "review": ["copilot", "ilmu", "nemo-super", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "ilmu-flash", "nemo-nano", "claude"],
 }
-assert not any(_is_vertex(p) for chain in CHAINS.values() for p in chain), "vertex must never be in a chain"
 
 
 def _route(kind: str, system: str, messages: list[dict], *, web: bool = False, cwd: str | None = None,
-           paths_prompt: list[dict] | None = None, prefer: list[str] | None = None) -> tuple[str, str, list[str]]:
+           paths_prompt: list[dict] | None = None, prefer: list[str] | None = None,
+           personal: bool = False, gemini_only: bool = False) -> tuple[str, str, list[str]]:
     """Try providers in order. paths_prompt is an alternative message list for providers
     that read files themselves (agy) instead of receiving inlined text."""
     tried: list[str] = []
-    if any(_is_vertex(p) for p in prefer or []):
-        # Only the named vertex providers, never a fallback to anything else.
-        chain = [p for p in prefer if _is_vertex(p)]
-    else:
-        chain = (prefer or []) + [p for p in CHAINS[kind] if p not in (prefer or [])]
+    chain = _chain(kind, prefer, gemini_only)
+    personal = personal or _looks_personal(system + "\n".join(
+        m["content"] for m in messages + (paths_prompt or [])))
     cfg = _load(CONFIG_FILE, {})
     for name in chain:
         p = PROVIDERS.get(name)
@@ -648,6 +675,9 @@ def _route(kind: str, system: str, messages: list[dict], *, web: bool = False, c
             continue
         if p.needs_key and not cfg.get(p.needs_key, {}).get("key"):
             continue  # not set up: skip silently
+        if _is_vertex(name) and (web or personal):
+            tried.append(f"{name} (skipped: {'no web search' if web else 'personal data stays off the government-run account'})")
+            continue
         cd = _cooling(name)
         if cd:
             hrs = (cd["until"] - time.time()) / 3600
@@ -692,7 +722,8 @@ def _prune_sessions() -> None:
 
 def _finish(kind: str, system: str, messages: list[dict], cwd: str | None, web: bool,
             out: str, provider: str, tried: list[str], sid: str | None = None,
-            path_messages: list[dict] | None = None) -> str:
+            path_messages: list[dict] | None = None, personal: bool = False,
+            gemini_only: bool = False) -> str:
     """Save the conversation for follow_up. path_messages is the same conversation with
     file paths instead of file text, used when agy picks up a follow-up."""
     reply = {"role": "assistant", "content": out}
@@ -701,8 +732,9 @@ def _finish(kind: str, system: str, messages: list[dict], cwd: str | None, web: 
     else:
         sid = uuid.uuid4().hex[:12]
         data = {"kind": kind, "system": system, "cwd": cwd, "web": web, "created": time.time()}
-        if _is_vertex(provider):
-            data["vertex"] = provider  # follow_up stays on vertex only
+    # Both flags stick to the session, so follow_up keeps them.
+    data["personal"] = personal or data.get("personal", False)
+    data["gemini_only"] = gemini_only or data.get("gemini_only", False)
     data["messages"] = messages + [reply]
     data["path_messages"] = (path_messages or messages) + [reply]
     _save(_session_path(sid), data)
@@ -862,7 +894,7 @@ WORKER_SYSTEM = (
 
 @mcp.tool()
 def delegate(prompt: str, files: list[str] | None = None, cwd: str | None = None,
-             prefer: list[str] | None = None) -> str:
+             prefer: list[str] | None = None, personal: bool = False) -> str:
     """Hand a drafting/analysis task to the first free model with quota left.
 
     files: absolute paths whose text is given to the model (secrets and ~/.claude are refused).
@@ -870,18 +902,23 @@ def delegate(prompt: str, files: list[str] | None = None, cwd: str | None = None
     GLM 5.3), then Claude Code Sonnet, agy Gemini 4 Hydrogen, Copilot, Codex, API providers,
     and ilmu-flash last.
     prefer ["vertex-neon"], ["vertex-carbon"] or ["vertex-argon"] = Gemini Enterprise on the user's
-    Rakyat Digital account: never personal data; no fallback, and follow-ups stay on it.
+    Rakyat Digital account; if it is out of quota, agy (the user's own Google AI plan) takes over,
+    and no other provider. In the normal order it backs up agy.
+    personal: set true when the task holds personal data (CVs, emails, chats, IDs, health, money);
+    it then never goes to Gemini Enterprise, which is a government-run account.
     The answer ends with the provider used and a session id for follow_up.
     """
     body = f"{prompt}\n\n{RETURN_FORMAT}"
     inline = [{"role": "user", "content": body + ("\n\n" + _files_block(files) if files else "")}]
     by_path = [{"role": "user", "content": body + ("\n\nFiles to read:\n" + "\n".join(files) if files else "")}]
-    out, prov, tried = _route("delegate", WORKER_SYSTEM, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer)
-    return _finish("delegate", WORKER_SYSTEM, inline, cwd, False, out, prov, tried, path_messages=by_path)
+    out, prov, tried = _route("delegate", WORKER_SYSTEM, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer,
+                              personal=personal)
+    return _finish("delegate", WORKER_SYSTEM, inline, cwd, False, out, prov, tried, path_messages=by_path,
+                   personal=personal, gemini_only=any(_is_vertex(p) for p in prefer or []))
 
 
 @mcp.tool()
-def analyze_files(files: list[str], question: str, prefer: list[str] | None = None) -> str:
+def analyze_files(files: list[str], question: str, prefer: list[str] | None = None, personal: bool = False) -> str:
     """Read files (text, code, CSV, Markdown, PDF) and answer a question about them, citing
     file + line or page for every claim."""
     if not files:
@@ -890,8 +927,10 @@ def analyze_files(files: list[str], question: str, prefer: list[str] | None = No
     inline = [{"role": "user", "content": f"{q}\n\n{_files_block(files)}"}]
     by_path = [{"role": "user", "content": f"{q}\n\nFiles to read:\n" + "\n".join(files)}]
     cwd = str(Path(files[0]).parent)
-    out, prov, tried = _route("analyze", WORKER_SYSTEM, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer)
-    return _finish("analyze", WORKER_SYSTEM, inline, cwd, False, out, prov, tried, path_messages=by_path)
+    out, prov, tried = _route("analyze", WORKER_SYSTEM, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer,
+                              personal=personal)
+    return _finish("analyze", WORKER_SYSTEM, inline, cwd, False, out, prov, tried, path_messages=by_path,
+                   personal=personal, gemini_only=any(_is_vertex(p) for p in prefer or []))
 
 
 @mcp.tool()
@@ -961,12 +1000,13 @@ def browse(urls: list[str], question: str, prefer: list[str] | None = None) -> s
     inline = [{"role": "user", "content": f"{q}\n\n" + "\n\n".join(parts)}]
     # kind "analyze": follow_up re-routes through the analyze chain with BROWSE_SYSTEM saved below.
     answer, prov, tried = _route("analyze", BROWSE_SYSTEM, inline, prefer=prefer)
-    return _finish("analyze", BROWSE_SYSTEM, inline, None, False, answer, prov, tried)
+    return _finish("analyze", BROWSE_SYSTEM, inline, None, False, answer, prov, tried,
+                   gemini_only=any(_is_vertex(p) for p in prefer or []))
 
 
 @mcp.tool()
 def review(content: str | None = None, files: list[str] | None = None, focus: str | None = None,
-           prefer: list[str] | None = None) -> str:
+           prefer: list[str] | None = None, personal: bool = False) -> str:
     """Adversarial second opinion on a draft, plan, diff or files. Defaults to a different
     model family from Claude's drafts where possible."""
     if not content and not files:
@@ -976,31 +1016,35 @@ def review(content: str | None = None, files: list[str] | None = None, focus: st
     inline = [{"role": "user", "content": ask + (content or "") + ("\n\n" + _files_block(files) if files else "")}]
     by_path = [{"role": "user", "content": ask + (content or "") + ("\n\nFiles to read:\n" + "\n".join(files) if files else "")}]
     cwd = str(Path(files[0]).parent) if files else None
-    out, prov, tried = _route("review", system, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer)
-    return _finish("review", system, inline, cwd, False, out, prov, tried, path_messages=by_path)
+    out, prov, tried = _route("review", system, inline, cwd=cwd, paths_prompt=by_path, prefer=prefer,
+                              personal=personal)
+    return _finish("review", system, inline, cwd, False, out, prov, tried, path_messages=by_path,
+                   personal=personal, gemini_only=any(_is_vertex(p) for p in prefer or []))
 
 
 @mcp.tool()
-def follow_up(session_id: str, question: str, prefer: list[str] | None = None) -> str:
+def follow_up(session_id: str, question: str, prefer: list[str] | None = None,
+              personal: bool = False) -> str:
     """Continue an earlier session (revision rounds, follow-up questions). The whole earlier
     conversation is resent, so any provider can pick it up."""
     data = _load(_session_path(session_id), None)
     if not data:
         raise WorkerError(f"No session {session_id} (sessions expire after 7 days).")
-    wants_vertex = any(_is_vertex(p) for p in prefer or [])
-    if data.get("vertex"):
-        # Rakyat Digital conversation: never let it continue on a non-vertex provider.
-        prefer = [p for p in prefer or [] if _is_vertex(p)] or [data["vertex"]]
-    elif wants_vertex:
-        raise WorkerError("This session was not started on Gemini Enterprise; personal/other content "
-                          "must not be sent to the RakyatDigital account. Start a new delegate with prefer vertex.")
+    personal = personal or data.get("personal", False)
+    old_vertex = data.get("vertex")  # sessions saved before the two accounts backed each other up
+    gemini_only = bool(data.get("gemini_only") or old_vertex)
+    if gemini_only:
+        # Started on Gemini Enterprise by request: only the two Gemini accounts may continue it.
+        prefer = [p for p in prefer or [] if _is_gemini_account(p)] or [old_vertex or VERTEX_PAIR[0]]
     ask = {"role": "user", "content": question}
     msgs = data["messages"] + [ask]
     by_path = data.get("path_messages", data["messages"]) + [ask]
     out, prov, tried = _route(data["kind"], data["system"], msgs, web=data.get("web", False),
-                              cwd=data.get("cwd"), paths_prompt=by_path, prefer=prefer)
+                              cwd=data.get("cwd"), paths_prompt=by_path, prefer=prefer,
+                              personal=personal, gemini_only=gemini_only)
     return _finish(data["kind"], data["system"], msgs, data.get("cwd"), data.get("web", False),
-                   out, prov, tried, sid=session_id, path_messages=by_path)
+                   out, prov, tried, sid=session_id, path_messages=by_path,
+                   personal=personal, gemini_only=gemini_only)
 
 
 @mcp.tool()
