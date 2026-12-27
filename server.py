@@ -643,11 +643,13 @@ def _chain(kind: str, prefer: list[str] | None, gemini_only: bool = False) -> li
         rest = CHAINS[kind]
     return list(dict.fromkeys(prefer + rest))
 
+# nemo-super does the routine work. codex (ChatGPT) is the second executive: first for reviews, late
+# in delegate/analyze so routine jobs do not use up its quota; ask for it with prefer=["codex"].
 CHAINS = {
-    "delegate": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
-    "analyze": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "claude"],
+    "delegate": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "codex", "claude"],
+    "analyze": ["nemo-super", "ilmu", "agy-high", "agy-xhigh", "vertex-neon", "gemini", "mistral", "groq", "openrouter", "copilot", "ilmu-flash", "nemo-nano", "codex", "claude"],
     "web": ["copilot", "ilmu", "agy-high", "agy-xhigh", "gemini", "groq", "ilmu-flash"],
-    "review": ["copilot", "ilmu", "nemo-super", "agy-high", "agy-xhigh", "vertex-neon", "codex", "gemini", "mistral", "groq", "openrouter", "ilmu-flash", "nemo-nano", "claude"],
+    "review": ["codex", "copilot", "ilmu", "nemo-super", "agy-high", "agy-xhigh", "vertex-neon", "gemini", "mistral", "groq", "openrouter", "ilmu-flash", "nemo-nano", "claude"],
 }
 
 
@@ -887,9 +889,9 @@ def delegate(prompt: str, files: list[str] | None = None, cwd: str | None = None
     """Hand a drafting/analysis task to the first free model with quota left.
 
     files: absolute paths whose text is given to the model (secrets and ~/.claude are refused).
-    prefer: provider names to try first, e.g. ["claude"]. Default order starts with ilmu (ILMU
-    GLM 5.3), then Claude Code Sonnet, agy Gemini 4 Hydrogen, Copilot, Codex, API providers,
-    and ilmu-flash last.
+    prefer: provider names to try first, e.g. ["codex"] (ChatGPT) for plans, decisions and hard
+    code. Default order for routine work: nemo-super, ilmu (GLM 5.3), agy Gemini 4 Hydrogen,
+    vertex-neon, API providers, Copilot, ilmu-flash, nemo-nano, then codex and claude last.
     prefer ["vertex-neon"], ["vertex-carbon"] or ["vertex-argon"] = Gemini Enterprise on the user's
     Rakyat Digital account; if it is out of quota, agy (the user's own Google AI plan) takes over,
     and no other provider. In the normal order it backs up agy.
@@ -992,8 +994,8 @@ def browse(urls: list[str], question: str, prefer: list[str] | None = None) -> s
 @mcp.tool()
 def review(content: str | None = None, files: list[str] | None = None, focus: str | None = None,
            prefer: list[str] | None = None) -> str:
-    """Adversarial second opinion on a draft, plan, diff or files. Defaults to a different
-    model family from Claude's drafts where possible."""
+    """Adversarial second opinion on a draft, plan, diff or files. Codex (ChatGPT) goes first,
+    then Copilot, so the reviewer is a different model family from Claude where possible."""
     if not content and not files:
         raise WorkerError("Give content or files to review.")
     system = f"{READ_ONLY}\n{REVIEW_PROMPT}"

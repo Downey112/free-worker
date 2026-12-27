@@ -1,12 +1,12 @@
 # free-worker
 
-A read-only MCP worker for Claude Code. Claude hands it drafting, file reading, web lookups and reviews; it sends each task to the first model that still has quota, and moves to the next when one runs out. The first choice is ILMU's GLM 5.3; direct Claude Code, Antigravity/Gemini, Codex and other providers remain available as fallbacks or explicit preferences.
+A read-only MCP worker for Claude Code. Claude hands it drafting, file reading, web lookups and reviews; it sends each task to the first model that still has quota, and moves to the next when one runs out. Routine work goes to nemo-super first. Codex (ChatGPT) is the second executive: it reviews first, and takes plans and hard code when asked for with `prefer`. The other providers are fallbacks or explicit preferences.
 
-## Providers, in fallback order
+## Providers
 
 | Name | What | Needs | Web search |
 | --- | --- | --- | --- |
-| `ilmu` | ILMU API (YTL AI Labs, the model behind ILMUcode) · `ilmu-glm-5.3`. **Paid** pay-as-you-go credit; first choice for drafting, file reading, reviews and web lookups | `setup ilmu` | yes (server-side search, RM0.04/search) |
+| `ilmu` | ILMU API (YTL AI Labs, the model behind ILMUcode) · `ilmu-glm-5.3`. **Paid** pay-as-you-go credit; second choice (after `nemo-super`) for drafting and file reading | `setup ilmu` | yes (server-side search, RM0.04/search) |
 | `claude` | Claude Code CLI · Sonnet, locked to restricted no-tool mode | `claude` installed and logged in | no |
 | `agy-high` | Antigravity CLI · Gemini 4 Hydrogen (High) | agy installed and logged in | yes |
 | `agy-xhigh` | Antigravity CLI · Gemini 4 Hydrogen (XHigh) | same | yes |
@@ -22,7 +22,7 @@ A read-only MCP worker for Claude Code. Claude hands it drafting, file reading, 
 
 Providers without a key are skipped. When a provider returns a quota error (agy's "Resets in …", HTTP 429, or HTTP 402 / ILMU `billing.*` for no credit left), it cools down for that long and the next one is used. Each answer ends with the provider used, a session id, and which providers it fell back past.
 
-Reviews (`review`) try ILMU GLM 5.3, direct Claude Sonnet, then Antigravity/Gemini. Web lookups go ILMU GLM 5.3 → Copilot (web_fetch only) → Gemini → Groq → ILMU Flash, with Antigravity/Gemini last.
+Reviews (`review`) try Codex (ChatGPT), Copilot, ILMU GLM 5.3, nemo-super, then Antigravity/Gemini. Web lookups go Copilot (web_fetch only) → ILMU GLM 5.3 → Antigravity/Gemini → Gemini API → Groq → ILMU Flash.
 
 ## Tools
 
@@ -46,7 +46,7 @@ Reviews (`review`) try ILMU GLM 5.3, direct Claude Sonnet, then Antigravity/Gemi
 - agy gets file paths rather than file text, and tasks longer than ~24,000 characters skip agy (Windows command-line limit).
 - `claude` runs Claude Code in restricted mode with no built-in tools, no MCP servers, no Chrome and no session persistence. It only receives text that free-worker has already checked and inlined.
 - Copilot runs in an empty folder with its built-in MCP servers off. Drafting, analysis and review tasks give it no tools at all, so it only sees the text free-worker passes it, after the blocklist above. Only web lookups give it a tool: `web_fetch` and nothing else (no shell, write or other file tools), with any URL allowed, and those calls send only the query text, never files. Copilot CLI has no read-only switch and ignores `--available-tools=""`, which is why the no-tool allowlist holds a tool name that doesn't exist. Copilot's own saved copy of each session is deleted right after the call. Prompts go to GitHub, so files passed to this provider leave the machine, as they do with the other API providers.
-- `codex` (OpenAI Codex CLI on the ChatGPT plan, after `copilot` in delegate/analyze/review) runs in an empty folder with `--ephemeral --sandbox read-only` and 22 features switched off (`CODEX_FEATURES_OFF`: shell, code-execution host, image viewer, sub-agents, web, ChatGPT apps/plugins, browser, computer use…). Read-only alone is not enough on Windows: Codex could still view images anywhere and call ChatGPT app connectors (deploy sites, change sharing). Tested 2026-11-27 on codex-cli 0.172.0: a canary file could not be read directly, through the tool host or through a sub-agent. Sign in once with `codex login`.
+- `codex` (OpenAI Codex CLI on the ChatGPT plan, first in review, near the end of delegate/analyze) runs in an empty folder with `--ephemeral --sandbox read-only` and 22 features switched off (`CODEX_FEATURES_OFF`: shell, code-execution host, image viewer, sub-agents, web, ChatGPT apps/plugins, browser, computer use…). Read-only alone is not enough on Windows: Codex could still view images anywhere and call ChatGPT app connectors (deploy sites, change sharing). Tested 2026-11-27 on codex-cli 0.172.0: a canary file could not be read directly, through the tool host or through a sub-agent. Sign in once with `codex login`.
 - `vertex-neon` / `vertex-carbon` / `vertex-argon` (Gemini Enterprise, Gemini 4 Neon / Carbon / Argon) use a Gemini Enterprise seat on a government-run account; its administrators may be able to see what is sent. They and agy (the personal Google AI plan) back each other up: when agy is out of quota the task goes to `vertex-neon`, and a task that names a vertex provider in `prefer` falls back to agy and to nothing else (its follow-ups too). No web lookups on vertex. Sign in with `scripts/vertex-login.ps1` (its own gcloud folder, `~/.rakyatdigital-gcloud`, owner-only), and again whenever the sign-in expires. Project and app ids go in `~/.free-worker/config.json` as `"vertex": {"project", "app_id"}`. Every call appears in that account's Gemini history. Prompts are capped at 30,000 characters.
 
 ## Add a free key (optional, any time)
